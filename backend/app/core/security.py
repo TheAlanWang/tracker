@@ -4,8 +4,9 @@ from threading import Lock
 
 import certifi
 import jwt
-from jwt import InvalidTokenError as PyJWTInvalidTokenError
-from jwt import PyJWKClient
+from jwt import PyJWKClient, PyJWTError
+
+from app.core.config import get_settings
 
 
 class InvalidTokenError(Exception):
@@ -13,11 +14,11 @@ class InvalidTokenError(Exception):
 
 
 # JWKS clients are expensive to instantiate (each verifies its own TLS
-# session to fetch the JWKS document) so we cache one per issuer for the
-# lifetime of the process. PyJWKClient itself caches the fetched keys
-# internally with a 5 minute lifespan; reusing the same client across
-# requests means we only pay the network round-trip once per ~5 minutes
-# per issuer, not on every request.
+# session to fetch the JWKS document) so we cache one per JWKS URL for the
+# lifetime of the process. The URL comes only from settings, so in practice
+# this holds a single client. PyJWKClient caches the fetched keys for
+# `lifespan` seconds (600 = 10 minutes); reusing the same client means we
+# pay the network round-trip about once per 10 minutes, not per request.
 _jwks_clients: dict[str, PyJWKClient] = {}
 _jwks_clients_lock = Lock()
 
@@ -65,21 +66,19 @@ def verify_and_decode_supabase_jwt(token: str, jwt_secret: str) -> dict:
     alg = _get_header_alg(token)
     try:
         if alg == "ES256":
-            # Supabase local dev v2+ issues ES256 tokens; fetch the public key
-            # from the JWKS endpoint that the Supabase auth server exposes.
-            # jwt_secret contains SUPABASE_URL when ES256 is used.
-            # We derive the JWKS URL from the token's issuer claim.
-            unverified = jwt.decode(token, options={"verify_signature": False})
-            iss = unverified.get("iss", "")
-            # iss is e.g. "http://127.0.0.1:54321/auth/v1"
-            jwks_url = iss.rstrip("/") + "/.well-known/jwks.json"
-            jwks_client = _get_jwks_client(jwks_url)
+            # Supabase local dev v2+ issues ES256 tokens; verify against the
+            # JWKS of OUR configured Supabase project. Never derive the URL
+            # from the token: its claims are attacker-controlled until the
+            # signature has been checked.
+            issuer = get_settings().supabase_url.rstrip("/") + "/auth/v1"
+            jwks_client = _get_jwks_client(issuer + "/.well-known/jwks.json")
             signing_key = jwks_client.get_signing_key_from_jwt(token)
             return jwt.decode(
                 token,
                 signing_key.key,
                 algorithms=["ES256"],
                 audience="authenticated",
+                issuer=issuer,
             )
         else:
             return jwt.decode(
@@ -88,7 +87,9 @@ def verify_and_decode_supabase_jwt(token: str, jwt_secret: str) -> dict:
                 algorithms=["HS256"],
                 audience="authenticated",
             )
-    except PyJWTInvalidTokenError as exc:
+    except PyJWTError as exc:
+        # PyJWTError also covers PyJWKClientError (JWKS fetch / unknown kid),
+        # so those become a 401 instead of an unhandled 500.
         raise InvalidTokenError(str(exc)) from exc
 
 
