@@ -82,6 +82,7 @@ def create_app() -> Starlette:
     app.add_middleware(
         AuthMiddleware,
         jwt_secret=cfg.supabase_jwt_secret,
+        supabase_url=cfg.supabase_url,
         protected_prefix="/mcp",
         resource_metadata_url=f"{cfg.server_base_url}/.well-known/oauth-protected-resource/mcp",
     )
