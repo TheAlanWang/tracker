@@ -25,6 +25,7 @@ class AuthMiddleware:
         self,
         app: ASGIApp,
         jwt_secret: str,
+        supabase_url: str,
         protected_prefix: str,
         resource_metadata_url: str,
     ) -> None:
@@ -32,15 +33,11 @@ class AuthMiddleware:
         self._secret = jwt_secret
         self._prefix = protected_prefix
         self._resource_metadata = resource_metadata_url
-        # JWKS clients cached per URL (they cache signing keys internally).
-        self._jwks_clients: dict[str, PyJWKClient] = {}
-
-    def _jwks_client(self, url: str) -> PyJWKClient:
-        c = self._jwks_clients.get(url)
-        if c is None:
-            c = PyJWKClient(url)
-            self._jwks_clients[url] = c
-        return c
+        # Issuer and JWKS URL come ONLY from config, never from the token:
+        # its claims are attacker-controlled until the signature is checked.
+        self._issuer = supabase_url.rstrip("/") + "/auth/v1"
+        # One client for our project's JWKS; it caches signing keys internally.
+        self._jwks_client = PyJWKClient(self._issuer + "/.well-known/jwks.json")
 
     def _decode(self, token: str) -> dict:
         """Verify a Supabase JWT (HS256 shared secret or ES256 via JWKS),
@@ -49,14 +46,13 @@ class AuthMiddleware:
         """
         alg = jwt.get_unverified_header(token).get("alg", "HS256")
         if alg == "ES256":
-            iss = jwt.decode(token, options={"verify_signature": False}).get("iss", "")
-            jwks_url = iss.rstrip("/") + "/.well-known/jwks.json"
-            signing_key = self._jwks_client(jwks_url).get_signing_key_from_jwt(token)
+            signing_key = self._jwks_client.get_signing_key_from_jwt(token)
             return jwt.decode(
                 token,
                 signing_key.key,
                 algorithms=["ES256"],
                 audience="authenticated",
+                issuer=self._issuer,
             )
         return jwt.decode(
             token,
